@@ -1,0 +1,21 @@
+﻿# Python virtual environments
+venv/
+.venv/
+
+# Python cache
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Environment variables
+.env
+.env.*
+
+# Face recognition model
+shape_predictor_68_face_landmarks.dat
+
+# Personal biometric data
+data_wajah.pkl
+
+# Database containing personal data
+databse_query/akses_perpustakaan_query_manual.sql
