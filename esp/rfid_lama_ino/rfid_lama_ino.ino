@@ -5,11 +5,11 @@
 #include <MFRC522.h>
 #include <Wire.h>
 #include <LiquidCrystal_I2C.h>
+#include <WiFiManager.h>
 
-// ================= KONFIGURASI WIFI & API =================
-const char* ssid = "DEMO_LAPTOP";           
-const char* password = "12345678";       
-const char* serverIP = "http://192.168.137.1:5000"; // GANTI DENGAN IP LAPTOP SERVER
+// ================= KONFIGURASI API =================
+WiFiManagerParameter param_server("server", "Server URL", "http://192.168.100.15:5000", 64);
+String serverIP = "http://192.168.100.15:5000";
 
 // ================= PIN =================
 #define SERVO_PIN   13
@@ -30,6 +30,155 @@ bool palangTerbuka = false;
 unsigned long waktuBuka = 0;
 unsigned long waktuCekServer = 0;
 unsigned long lastRfidTime = 0;
+
+#include <string.h>
+
+// ==========================================
+// PEMBACA NDEF MIFARE CLASSIC 1K
+// ==========================================
+MFRC522::MIFARE_Key ndefKey;
+
+bool bacaBlokMifare(byte alamat, byte *hasil) {
+  MFRC522::StatusCode status;
+  byte buffer[18];
+  byte ukuran = sizeof(buffer);
+
+  byte sektor = alamat / 4;
+  byte trailer = sektor * 4 + 3;
+
+  if (alamat == trailer) {
+    return false;
+  }
+
+  status = rfid.PCD_Authenticate(
+    MFRC522::PICC_CMD_MF_AUTH_KEY_A,
+    trailer,
+    &ndefKey,
+    &(rfid.uid)
+  );
+
+  if (status != MFRC522::STATUS_OK) {
+    Serial.print("[NDEF] Autentikasi gagal blok ");
+    Serial.println(alamat);
+    return false;
+  }
+
+  status = rfid.MIFARE_Read(alamat, buffer, &ukuran);
+
+  if (status != MFRC522::STATUS_OK) {
+    Serial.print("[NDEF] Gagal membaca blok ");
+    Serial.println(alamat);
+    return false;
+  }
+
+  memcpy(hasil, buffer, 16);
+  return true;
+}
+
+bool bacaNDEF(String &nim, String &nama, String &prodi) {
+  const byte daftarBlok[] = { 4, 5, 6, 8, 9, 10 };
+  byte data[96];
+  int posisi = 0;
+
+  for (byte i = 0; i < sizeof(daftarBlok); i++) {
+    byte blok[16];
+    if (!bacaBlokMifare(daftarBlok[i], blok)) {
+      return false;
+    }
+    memcpy(data + posisi, blok, 16);
+    posisi += 16;
+  }
+
+  int awalNdef = -1;
+  int panjangNdef = 0;
+
+  for (int i = 0; i < posisi - 2; i++) {
+    if (data[i] == 0x03) {
+      awalNdef = i + 2;
+      panjangNdef = data[i + 1];
+      break;
+    }
+  }
+
+  if (awalNdef < 0 || panjangNdef <= 0 || awalNdef + panjangNdef > posisi) {
+    Serial.println("[NDEF] TLV tidak ditemukan atau tidak valid.");
+    return false;
+  }
+
+  int p = awalNdef;
+
+  if (data[p] != 0xD1) {
+    Serial.println("[NDEF] Tipe record tidak sesuai.");
+    return false;
+  }
+
+  byte panjangType = data[p + 1];
+  byte panjangPayload = data[p + 2];
+  p += 3;
+
+  if (panjangType != 1 || data[p] != 'T') {
+    Serial.println("[NDEF] Bukan Text Record.");
+    return false;
+  }
+  p++;
+
+  if (p + panjangPayload > awalNdef + panjangNdef) {
+    Serial.println("[NDEF] Panjang payload tidak valid.");
+    return false;
+  }
+
+  byte statusText = data[p];
+  byte panjangBahasa = statusText & 0x3F;
+  p++;
+  p += panjangBahasa;
+
+  int panjangTeks = panjangPayload - 1 - panjangBahasa;
+  if (panjangTeks <= 0) return false;
+
+  String teks = "";
+  for (int i = 0; i < panjangTeks; i++) {
+    teks += (char)data[p + i];
+  }
+
+  Serial.println("[NDEF] Isi kartu:");
+  Serial.println(teks);
+
+  teks.replace("\r", "");
+
+  int awalNIM = teks.indexOf("NIM");
+  int awalNama = teks.indexOf("Nama");
+  int awalProdi = teks.indexOf("Prodi");
+
+  if (awalNIM < 0 || awalNama < 0 || awalProdi < 0) {
+    Serial.println("[NDEF] Format identitas tidak lengkap.");
+    return false;
+  }
+
+  int titikNIM = teks.indexOf(":", awalNIM);
+  int titikNama = teks.indexOf(":", awalNama);
+  int titikProdi = teks.indexOf(":", awalProdi);
+
+  if (titikNIM < 0 || titikNama < 0 || titikProdi < 0) return false;
+
+  nim = teks.substring(titikNIM + 1, awalNama);
+  nama = teks.substring(titikNama + 1, awalProdi);
+  prodi = teks.substring(titikProdi + 1);
+
+  nim.trim();
+  nama.trim();
+  prodi.trim();
+
+  if (nim.length() == 0 || nama.length() == 0 || prodi.length() == 0) {
+    return false;
+  }
+
+  Serial.println("[NDEF] Identitas berhasil dibaca.");
+  Serial.println("NIM: " + nim);
+  Serial.println("Nama: " + nama);
+  Serial.println("Prodi: " + prodi);
+
+  return true;
+}
 
 // ================= FUNGSI AKSI =================
 void bunyiValid() {
@@ -96,6 +245,12 @@ void setup() {
 
   SPI.begin(); 
   rfid.PCD_Init();
+  byte keyNDEF[6] = {
+    0xD3, 0xF7, 0xD3, 0xF7, 0xD3, 0xF7
+  };
+  for (byte i = 0; i < 6; i++) {
+    ndefKey.keyByte[i] = keyNDEF[i];
+  }
   delay(100);
   
   byte versiRC522 = rfid.PCD_ReadRegister(MFRC522::VersionReg);
@@ -108,23 +263,40 @@ void setup() {
     Serial.println("[OK] RC522 Terdeteksi dengan baik.");
   }
 
-  Serial.print("Menghubungkan WiFi");
-  WiFi.begin(ssid, password);
-  
-  int timeout = 0;
-  while (WiFi.status() != WL_CONNECTED && timeout < 20) { 
-    delay(500); Serial.print("."); timeout++;
-  }
-  
-  Serial.println();
-  if (WiFi.status() == WL_CONNECTED) {
+  // ================= WIFI MANAGER =================
+  WiFiManager wm;
+  wm.addParameter(&param_server);
+
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Cek WiFi...");
+
+  Serial.println("Menghubungkan WiFi via WiFiManager...");
+  // wm.resetSettings() tetap dipertahankan sesuai permintaan
+  wm.resetSettings();
+  bool res = wm.autoConnect("ESP32-Setup", "12345678");
+
+  if (!res) {
+    Serial.println("[WARN] Gagal terhubung ke WiFi / portal timeout.");
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("WiFi Gagal");
+    lcd.setCursor(0, 1);
+    lcd.print("Cek Serial");
+    delay(3000);
+    ESP.restart();
+  } else {
     Serial.print("[OK] WiFi terhubung, IP ESP32: ");
     Serial.println(WiFi.localIP());
-  } else {
-    Serial.println("[WARN] Gagal konek WiFi. Sistem tidak bisa verifikasi.");
+
+    serverIP = String(param_server.getValue());
+    if (serverIP.length() == 0) {
+      serverIP = "http://192.168.137.1:5000";
+    }
+    Serial.print("[OK] Server URL: ");
+    Serial.println(serverIP);
   }
 
-  // ==============================
   delay(1500);
   lcd.clear();
   lcd.setCursor(0, 0);
@@ -135,14 +307,25 @@ void setup() {
 
 // ================= FUNGSI BACA RFID (ONLINE) =================
 void cekKartuRFID() {
-  if (!rfid.PICC_IsNewCardPresent()) {
-    return; 
+  // Bersihkan state sebelumnya agar kartu dari HALT bisa dibangunkan
+  rfid.PICC_HaltA();
+  rfid.PCD_StopCrypto1();
+
+  // Gunakan WakeupA (WUPA) untuk mendeteksi kartu, termasuk yang sedang HALT
+  byte bufferATQA[2];
+  byte bufferSize = sizeof(bufferATQA);
+  MFRC522::StatusCode wakeStatus = rfid.PICC_WakeupA(bufferATQA, &bufferSize);
+
+  if (wakeStatus != MFRC522::STATUS_OK && wakeStatus != MFRC522::STATUS_COLLISION) {
+    return; // tidak ada kartu
   }
-  
+
   Serial.println("[RFID] Ada kartu terdeteksi, membaca...");
 
   if (!rfid.PICC_ReadCardSerial()) {
     Serial.println("[RFID] Gagal baca serial kartu.");
+    rfid.PICC_HaltA();
+    rfid.PCD_StopCrypto1();
     return;
   }
 
@@ -161,6 +344,18 @@ void cekKartuRFID() {
   }
   lastRfidTime = millis();
 
+  // Baca isi kartu NDEF (NIM, Nama, Prodi)
+  String nim = "";
+  String nama = "";
+  String prodi = "";
+  bool ndefOk = bacaNDEF(nim, nama, prodi);
+
+  if (ndefOk) {
+    Serial.println("[RFID] Data kartu lengkap: NIM=" + nim + ", Nama=" + nama + ", Prodi=" + prodi);
+  } else {
+    Serial.println("[RFID] Data NDEF tidak terbaca, lanjut kirim UID saja.");
+  }
+
   if (WiFi.status() != WL_CONNECTED) {
     tolakAkses("WiFi Terputus");
     rfid.PICC_HaltA(); rfid.PCD_StopCrypto1(); return;
@@ -171,10 +366,15 @@ void cekKartuRFID() {
   lcd.print("Memverifikasi..");
 
   HTTPClient http;
-  http.begin(String(serverIP) + "/api/rfid");
+  http.begin(serverIP + "/api/rfid");
   http.addHeader("Content-Type", "application/json");
 
-  String jsonPayload = "{\"uid\":\"" + uidString + "\"}";
+  String jsonPayload = "{\"uid\":\"" + uidString + "\"";
+  if (ndefOk) {
+    jsonPayload += ",\"nim\":\"" + nim + "\",\"nama\":\"" + nama + "\",\"prodi\":\"" + prodi + "\"";
+  }
+  jsonPayload += "}";
+
   int httpResponseCode = http.POST(jsonPayload);
 
   if (httpResponseCode > 0) {
@@ -183,7 +383,7 @@ void cekKartuRFID() {
     Serial.println(response);
 
     bool izin = false;
-    String nama = "";
+    String namaResp = "";
     String alasan = "";
 
     if (response.indexOf("\"izin\": true") >= 0 || response.indexOf("\"izin\":true") >= 0) {
@@ -194,7 +394,7 @@ void cekKartuRFID() {
         int startQuote = response.indexOf("\"", namaIndex + 7);
         int endQuote = response.indexOf("\"", startQuote + 1);
         if (startQuote >= 0 && endQuote >= 0) {
-          nama = response.substring(startQuote + 1, endQuote);
+          namaResp = response.substring(startQuote + 1, endQuote);
         }
       }
     } else {
@@ -209,17 +409,16 @@ void cekKartuRFID() {
     }
 
     if (izin) {
-      Serial.println("[RFID] Akses Diterima: " + nama);
+      Serial.println("[RFID] Akses Diterima: " + namaResp);
       if (!palangTerbuka) {
-        bukaPalang(nama, "Kartu");
+        bukaPalang(namaResp, "Kartu");
       } else {
         waktuBuka = millis();
-        // Tampilkan nama lagi jika kartu ditempel saat palang terbuka
         lcd.clear();
         lcd.setCursor(0, 0);
         lcd.print("Halo,");
         lcd.setCursor(0, 1);
-        lcd.print(nama);
+        lcd.print(namaResp);
       }
     } else {
       if (alasan == "") alasan = "Kartu Asing";
@@ -243,7 +442,7 @@ void cekPerintahServer() {
     
     if (WiFi.status() == WL_CONNECTED) {
       HTTPClient http;
-      http.begin(String(serverIP) + "/api/perintah");
+      http.begin(serverIP + "/api/perintah");
       int kode = http.GET();
       
       if (kode == 200) {
@@ -256,7 +455,6 @@ void cekPerintahServer() {
             waktuBuka = millis(); 
           }
         }
-        
         else if (balasan.indexOf("\"ditolak\": true") >= 0 || balasan.indexOf("\"ditolak\":true") >= 0) {
           tolakAkses("Wajah Asing");
         }

@@ -1,3 +1,4 @@
+import html
 import threading
 import time
 import base64
@@ -203,52 +204,290 @@ def wajah():
         db.catat_kunjungan(id_pengguna, "WAJAH", d.get("tujuan"), d.get("jarak"), d.get("waktu_proses_ms"))
         minta_buka()
     return jsonify(izin=True, nama=nama, dicatat=dicatat)
+
 @app.post("/api/rfid")
 def rfid():
-    d = request.get_json(force=True)
-    uid = str(d["uid"]).strip().upper()
-    pengguna = db.cari_pengguna_uid(uid)
-    
-    if pengguna is None:
-        if boleh_catat(("TOLAK", "RFID", uid), COOLDOWN_TOLAK):
-            db.catat_ditolak("RFID", "Kartu tidak terdaftar", uid_kartu=uid)
-        return jsonify(izin=False, alasan="Kartu tidak terdaftar")
-    
-    id_pengguna, nama = pengguna
-    
-    # --- CEK APAKAH SUDAH ABSEN HARI INI ---
-    db_conn = db.koneksi()
-    cur = db_conn.cursor()
-    cur.execute("SELECT COUNT(*) FROM kunjungan WHERE id_pengguna = %s AND DATE(waktu) = CURDATE()", (id_pengguna,))
-    sudah_absen = cur.fetchone()[0] > 0
-    cur.close(); db_conn.close()
+    try:
+        d = request.get_json(force=True) or {}
 
-    if sudah_absen:
-        minta_buka()
-        return jsonify(izin=True, nama=nama, dicatat=False, pesan="Akses Diterima (Sudah absen hari ini)")
+        uid = str(d.get("uid", "")).strip().upper()
+        uid = uid.replace(":", "").replace("-", "").replace(" ", "")
 
-    dicatat = boleh_catat(("RFID", id_pengguna), COOLDOWN_KUNJUNGAN)
-    if dicatat:
-        db.catat_kunjungan(id_pengguna, "RFID", d.get("tujuan"))
-        minta_buka()
-    return jsonify(izin=True, nama=nama, dicatat=dicatat)
+        if not uid:
+            return jsonify(
+                izin=False,
+                alasan="UID kartu tidak terbaca."
+            ), 400
 
-@app.post("/api/ditolak")
-def ditolak():
-    d = request.get_json(force=True)
-    jalur = d.get("jalur", "WAJAH")
-    alasan = d.get("alasan", "Tidak dikenal")
-    
-    # Catat ke database (pakai cooldown agar database tidak penuh)
-    dicatat = boleh_catat(("TOLAK", jalur, alasan), COOLDOWN_TOLAK)
-    if dicatat: 
-        db.catat_ditolak(jalur, alasan, d.get("uid_kartu"), d.get("jarak"))
-    
-    # SELALU kirim sinyal ke ESP32, meskipun database tidak mencatat (karena cooldown)
-    with kunci:
-        perintah["ditolak"] = True
-        
-    return jsonify(izin=False, dicatat=dicatat)
+        # ======================================
+        # 1. PERIKSA DATA KARTU DI DATABASE
+        # ======================================
+
+        conn = db.koneksi()
+        cur = conn.cursor()
+
+        cur.execute(
+            """
+            SELECT id_pengguna, nama, aktif, status_verifikasi
+            FROM pengguna
+            WHERE uid_kartu = %s
+            LIMIT 1
+            """,
+            (uid,)
+        )
+
+        pengguna = cur.fetchone()
+        cur.close()
+        conn.close()
+
+        # ======================================
+        # 2. JIKA UID SUDAH PERNAH TERDAFTAR
+        # ======================================
+
+        if pengguna:
+            id_pengguna, nama, aktif, status = pengguna
+
+            if status == "menunggu":
+                return jsonify(
+                    izin=False,
+                    status="menunggu",
+                    alasan="Pendaftaran menunggu persetujuan admin."
+                )
+
+            if status == "ditolak" or not aktif:
+                return jsonify(
+                    izin=False,
+                    status="ditolak",
+                    alasan="Pendaftaran kartu ditolak atau tidak aktif."
+                )
+
+            # ==================================
+            # 3. CEK KUNJUNGAN HARI INI
+            # ==================================
+
+            db_conn = db.koneksi()
+            cur = db_conn.cursor()
+
+            cur.execute(
+                """
+                SELECT COUNT(*)
+                FROM kunjungan
+                WHERE id_pengguna = %s
+                AND DATE(waktu) = CURDATE()
+                """,
+                (id_pengguna,)
+            )
+
+            sudah_absen = cur.fetchone()[0] > 0
+
+            cur.close()
+            db_conn.close()
+
+            if sudah_absen:
+                minta_buka()
+
+                return jsonify(
+                    izin=True,
+                    nama=nama,
+                    dicatat=False,
+                    pesan="Akses Diterima (Sudah absen hari ini)"
+                )
+
+            dicatat = boleh_catat(
+                ("RFID", id_pengguna),
+                COOLDOWN_KUNJUNGAN
+            )
+
+            if dicatat:
+                db.catat_kunjungan(
+                    id_pengguna,
+                    "RFID",
+                    d.get("tujuan")
+                )
+                minta_buka()
+
+            return jsonify(
+                izin=True,
+                nama=nama,
+                dicatat=dicatat
+            )
+
+        # ======================================
+        # 4. UID BARU: PERIKSA DATA NDEF
+        # ======================================
+
+        nim = str(d.get("nim", "")).strip()
+        nama = str(d.get("nama", "")).strip()
+        prodi = str(d.get("prodi", "")).strip()
+
+        if not nim or not nama or not prodi:
+            if boleh_catat(
+                ("TOLAK", "RFID", uid),
+                COOLDOWN_TOLAK
+            ):
+                db.catat_ditolak(
+                    "RFID",
+                    "Kartu tidak terdaftar atau data NDEF tidak lengkap",
+                    uid_kartu=uid
+                )
+
+            return jsonify(
+                izin=False,
+                status="data_tidak_lengkap",
+                alasan="Kartu belum terdaftar. Data NDEF tidak lengkap."
+            )
+
+        # ======================================
+        # 5. VALIDASI PROGRAM STUDI
+        # ======================================
+
+        # Menyesuaikan tulisan prodi dari NFC Tools
+        if prodi == "Teknologi Informasi":
+            prodi = "Teknologi Informasi S1"
+
+        fakultas = DATA_PRODI.get(prodi)
+
+        if fakultas is None:
+            return jsonify(
+                izin=False,
+                status="prodi_tidak_valid",
+                alasan="Program studi tidak dikenali."
+            )
+
+        # ======================================
+        # 6. SIMPAN PENDAFTARAN MENUNGGU ADMIN
+        # ======================================
+
+        berhasil, pesan = db.tambah_pendaftaran_rfid(
+            nim=nim,
+            nama=nama,
+            prodi=prodi,
+            fakultas=fakultas,
+            uid_kartu=uid
+        )
+
+        if not berhasil:
+            return jsonify(
+                izin=False,
+                status="duplikat",
+                alasan=pesan
+            )
+
+        print("[RFID] Pendaftaran baru menunggu persetujuan admin:")
+        print("NIM:", nim)
+        print("Nama:", nama)
+        print("Prodi:", prodi)
+        print("UID:", uid)
+
+        # Tidak membuka palang sebelum persetujuan admin
+        return jsonify(
+            izin=False,
+            status="menunggu",
+            alasan="Pendaftaran berhasil dikirim. Menunggu persetujuan admin."
+        )
+
+    except Exception as e:
+        print("[ERROR RFID]", str(e))
+
+        return jsonify(
+            izin=False,
+            alasan="Terjadi kesalahan pada server."
+        ), 500
+
+
+# ==========================================
+# API PERSETUJUAN REGISTRASI RFID
+# ==========================================
+
+@app.get("/api/pendaftaran-rfid")
+@login_required
+def api_pendaftaran_rfid():
+    try:
+        data = db.ambil_pendaftaran_menunggu()
+
+        hasil = []
+
+        for row in data:
+            hasil.append({
+                "id_pengguna": row[0],
+                "nim": row[1],
+                "nama": row[2],
+                "prodi": row[3],
+                "fakultas": row[4],
+                "uid": row[5],
+                "dibuat": str(row[6])
+            })
+
+        return jsonify(
+            sukses=True,
+            data=hasil
+        )
+
+    except Exception as e:
+        print("[ERROR PENDAFTARAN]", str(e))
+
+        return jsonify(
+            sukses=False,
+            pesan="Gagal mengambil data pendaftaran."
+        ), 500
+
+
+@app.post("/api/pendaftaran-rfid/<int:id_pengguna>/keputusan")
+@login_required
+def keputusan_pendaftaran_rfid(id_pengguna):
+    try:
+        data = request.get_json(force=True) or {}
+        keputusan = data.get("keputusan")
+
+        if keputusan not in ["disetujui", "ditolak"]:
+            return jsonify(
+                sukses=False,
+                pesan="Keputusan tidak valid."
+            ), 400
+
+        conn = db.koneksi()
+        cur = conn.cursor()
+
+        cur.execute(
+            """
+            UPDATE pengguna
+            SET status_verifikasi = %s,
+                aktif = %s
+            WHERE id_pengguna = %s
+              AND status_verifikasi = 'menunggu'
+            """,
+            (
+                keputusan,
+                1 if keputusan == "disetujui" else 0,
+                id_pengguna
+            )
+        )
+
+        berubah = cur.rowcount
+        conn.commit()
+
+        cur.close()
+        conn.close()
+
+        if berubah == 0:
+            return jsonify(
+                sukses=False,
+                pesan="Data tidak ditemukan atau sudah diproses."
+            ), 404
+
+        return jsonify(
+            sukses=True,
+            pesan="Pendaftaran berhasil " + keputusan + "."
+        )
+
+    except Exception as e:
+        print("[ERROR KEPUTUSAN RFID]", str(e))
+
+        return jsonify(
+            sukses=False,
+            pesan="Gagal memproses persetujuan."
+        ), 500
+
 
 @app.get("/api/perintah")
 def ambil_perintah():
@@ -415,104 +654,529 @@ def beranda():
     """
     return buat_halaman(konten)
 
+
 @app.route("/pendaftaran", methods=["GET", "POST"])
 @login_required
 def pendaftaran():
     pesan = ""
+
+    # ==========================================
+    # PENDAFTARAN MANUAL
+    # ==========================================
+
     if request.method == "POST":
-        nim = request.form.get("nim"); nama = request.form.get("nama"); kategori = request.form.get("kategori")
-        prodi = request.form.get("prodi"); fakultas = request.form.get("fakultas")
+        nim = request.form.get("nim", "").strip()
+        nama = request.form.get("nama", "").strip()
+        kategori = request.form.get("kategori")
+        prodi = request.form.get("prodi")
+        fakultas = request.form.get("fakultas")
         uid = request.form.get("uid", "").strip().upper()
         image_b64 = request.form.get("image_data")
-        
-        # Jika UID kosong, pastikan bernilai None
+
         if uid:
-            uid = uid.replace(":", " ").replace("-", " ")
-            while "  " in uid: uid = uid.replace("  ", " ")
-            uid = uid.strip()
+            uid = uid.replace(":", "").replace("-", "").replace(" ", "")
             if uid == "":
                 uid = None
         else:
             uid = None
+
         try:
-            id_baru = db.tambah_pengguna(nim, nama, kategori, prodi, fakultas, uid)
+            id_baru = db.tambah_pengguna(
+                nim, nama, kategori, prodi, fakultas, uid
+            )
+
             if image_b64:
-                if "," in image_b64: image_b64 = image_b64.split(",")[1]
-                img_np = np.array(Image.open(io.BytesIO(base64.b64decode(image_b64))).convert('RGB'))
+                if "," in image_b64:
+                    image_b64 = image_b64.split(",")[1]
+
+                img_np = np.array(
+                    Image.open(
+                        io.BytesIO(base64.b64decode(image_b64))
+                    ).convert("RGB")
+                )
+
                 lokasi = face_recognition.face_locations(img_np)
+
                 if len(lokasi) != 1:
-                    pesan = f"<p style='color:orange;'><b>Peringatan:</b> Identitas {nama} tersimpan, gagal daftar wajah.</p>"
+                    pesan = (
+                        "<p style='color:orange;'>"
+                        "<b>Peringatan:</b> Identitas "
+                        f"{html.escape(nama)} tersimpan, "
+                        "tetapi gagal mendaftarkan wajah."
+                        "</p>"
+                    )
                 else:
-                    db.simpan_encoding(id_baru, face_recognition.face_encodings(img_np, lokasi)[0])
-                    pesan = f"<p style='color:green;'><b>Berhasil!</b> Identitas dan Wajah {nama} didaftarkan.</p>"
+                    db.simpan_encoding(
+                        id_baru,
+                        face_recognition.face_encodings(
+                            img_np, lokasi
+                        )[0]
+                    )
+
+                    pesan = (
+                        "<p style='color:green;'>"
+                        f"<b>Berhasil!</b> Identitas dan wajah "
+                        f"{html.escape(nama)} berhasil didaftarkan."
+                        "</p>"
+                    )
             else:
-                pesan = f"<p style='color:orange;'><b>Berhasil!</b> Identitas {nama} tersimpan, foto belum diambil.</p>"
+                pesan = (
+                    "<p style='color:green;'>"
+                    f"<b>Berhasil!</b> Identitas "
+                    f"{html.escape(nama)} tersimpan, "
+                    "foto belum diambil."
+                    "</p>"
+                )
+
         except Exception as e:
-            pesan = f"<p style='color:red;'><b>Gagal:</b> {e}</p>"
-    opsi_fakultas = "".join([f"<option value='{f}'>{f}</option>" for f in DAFTAR_FAKULTAS])
+            pesan = (
+                "<p style='color:red;'>"
+                f"<b>Gagal:</b> {html.escape(str(e))}"
+                "</p>"
+            )
+
+    # ==========================================
+    # AMBIL PENDAFTARAN RFID MENUNGGU
+    # ==========================================
+
+    try:
+        daftar_pending = db.ambil_pendaftaran_menunggu()
+
+        baris_pending = ""
+
+        for row in daftar_pending:
+            id_pengguna = row[0]
+            nim_pending = html.escape(str(row[1] or ""))
+            nama_pending = html.escape(str(row[2] or ""))
+            prodi_pending = html.escape(str(row[3] or "-"))
+            fakultas_pending = html.escape(str(row[4] or "-"))
+            uid_pending = html.escape(str(row[5] or "-"))
+            waktu_pending = html.escape(str(row[6] or "-"))
+
+            baris_pending += f"""
+            <tr>
+                <td style="text-align:center;">
+                    <input
+                        type="checkbox"
+                        class="pilih-pendaftaran"
+                        value="{id_pengguna}"
+                        style="width:18px;height:18px;"
+                    >
+                </td>
+                <td>{nim_pending}</td>
+                <td>{nama_pending}</td>
+                <td>{prodi_pending}</td>
+                <td>{fakultas_pending}</td>
+                <td>{uid_pending}</td>
+                <td>{waktu_pending}</td>
+            </tr>
+            """
+
+        if not daftar_pending:
+            baris_pending = """
+            <tr>
+                <td colspan="7" style="text-align:center;padding:20px;">
+                    Belum ada pendaftaran RFID yang menunggu persetujuan.
+                </td>
+            </tr>
+            """
+
+    except Exception as e:
+        print("[ERROR DAFTAR RFID]", str(e))
+
+        baris_pending = """
+        <tr>
+            <td colspan="7" style="text-align:center;color:red;">
+                Gagal mengambil data pendaftaran RFID.
+            </td>
+        </tr>
+        """
+
+    jumlah_pending = len(daftar_pending) if 'daftar_pending' in locals() else 0
+
+    # ==========================================
+    # OPSI FAKULTAS
+    # ==========================================
+
+    opsi_fakultas = "".join(
+        [
+            f"<option value='{html.escape(f)}'>"
+            f"{html.escape(f)}</option>"
+            for f in DAFTAR_FAKULTAS
+        ]
+    )
+
+    # ==========================================
+    # TAMPILAN HALAMAN PENDAFTARAN
+    # ==========================================
+
     konten = f"""
-    <div class="card" style="max-width: 900px; margin: auto;">
-        <h2>Form Pendaftaran Pengguna</h2>{pesan}
+    <div class="card" style="max-width:1100px;margin:auto;">
+        <h2>Form Pendaftaran Pengguna</h2>
+
+        {pesan}
+
         <form method="POST" id="formPendaftaran">
-            <div style="display: flex; gap: 30px; flex-wrap: wrap;">
-                <div style="flex: 1; min-width: 300px;">
-                    <div class="form-group"><label>NIM / NIDN</label><input type="text" name="nim" required placeholder="Masukkan NIM"></div>
-                    <div class="form-group"><label>Nama Lengkap</label><input type="text" name="nama" required placeholder="Nama Lengkap"></div>
-                    <div class="form-group"><label>Kategori</label><select name="kategori"><option value="mahasiswa">Mahasiswa</option><option value="dosen">Dosen</option><option value="karyawan">Karyawan</option><option value="nonanggota">Non-Anggota</option></select></div>
-                    <div class="form-group"><label>Fakultas</label><select name="fakultas" id="fakultas" onchange="updateProdi()" required><option value="">-- Pilih Fakultas --</option>{opsi_fakultas}</select></div>
-                    <div class="form-group"><label>Program Studi</label><select name="prodi" id="prodi" required><option value="">-- Pilih Fakultas Dahulu --</option></select></div>
-                    <div class="form-group"><label>UID Kartu RFID (Opsional)</label><input type="text" name="uid" placeholder="C3 28 28 38"></div>
+
+            <div style="display:flex;gap:30px;flex-wrap:wrap;">
+
+                <div style="flex:1;min-width:300px;">
+
+                    <div class="form-group">
+                        <label>NIM / NIDN</label>
+                        <input type="text" name="nim"
+                               required placeholder="Masukkan NIM">
+                    </div>
+
+                    <div class="form-group">
+                        <label>Nama Lengkap</label>
+                        <input type="text" name="nama"
+                               required placeholder="Nama Lengkap">
+                    </div>
+
+                    <div class="form-group">
+                        <label>Kategori</label>
+                        <select name="kategori">
+                            <option value="mahasiswa">Mahasiswa</option>
+                            <option value="dosen">Dosen</option>
+                            <option value="karyawan">Karyawan</option>
+                            <option value="nonanggota">Non-Anggota</option>
+                        </select>
+                    </div>
+
+                    <div class="form-group">
+                        <label>Fakultas</label>
+                        <select name="fakultas" id="fakultas"
+                                onchange="updateProdi()" required>
+                            <option value="">-- Pilih Fakultas --</option>
+                            {opsi_fakultas}
+                        </select>
+                    </div>
+
+                    <div class="form-group">
+                        <label>Program Studi</label>
+                        <select name="prodi" id="prodi" required>
+                            <option value="">
+                                -- Pilih Fakultas Dahulu --
+                            </option>
+                        </select>
+                    </div>
+
+                    <div class="form-group">
+                        <label>UID Kartu RFID (Opsional)</label>
+                        <input type="text" name="uid"
+                               placeholder="C3 28 28 38">
+                    </div>
+
                 </div>
-                <div style="flex: 1; min-width: 300px; text-align: center; background: #f8f9fa; padding: 20px; border-radius: 10px;">
-                    <label style="display:block; margin-bottom:15px; font-weight:bold; font-size: 18px;">Ambil Foto Wajah</label>
-                    <div style="position: relative; display: inline-block; border: 4px solid #3498db; border-radius: 10px; overflow: hidden;">
-                        <video id="video" width="320" height="240" autoplay style="display: block;"></video>
-                        <canvas id="canvas" width="320" height="240" style="display:none;"></canvas>
-                    </div><br>
-                    <button type="button" onclick="ambilFoto()" class="btn btn-primary" style="margin-top: 15px; width: 100%;">📷 Ambil Foto</button>
-                    <p id="statusKamera" style="color: #e74c3c; font-size: 14px; margin-top: 15px; font-weight: bold;">Kamera belum diambil</p>
-                    <input type="hidden" name="image_data" id="image_data">
+
+                <div style="flex:1;min-width:300px;text-align:center;
+                            background:#f8f9fa;padding:20px;
+                            border-radius:10px;">
+
+                    <label style="display:block;margin-bottom:15px;
+                                  font-weight:bold;font-size:18px;">
+                        Ambil Foto Wajah
+                    </label>
+
+                    <div style="position:relative;display:inline-block;
+                                border:4px solid #3498db;
+                                border-radius:10px;overflow:hidden;">
+
+                        <video id="video" width="320" height="240"
+                               autoplay style="display:block;"></video>
+
+                        <canvas id="canvas" width="320" height="240"
+                                style="display:none;"></canvas>
+
+                    </div>
+
+                    <br>
+
+                    <button type="button" onclick="ambilFoto()"
+                            class="btn btn-primary"
+                            style="margin-top:15px;width:100%;">
+                        📷 Ambil Foto
+                    </button>
+
+                    <p id="statusKamera"
+                       style="color:#e74c3c;font-size:14px;
+                              margin-top:15px;font-weight:bold;">
+                        Kamera belum diambil
+                    </p>
+
+                    <input type="hidden" name="image_data"
+                           id="image_data">
+
                 </div>
+
             </div>
-            <hr style="margin: 30px 0; border: 0; border-top: 1px solid #ddd;">
-            <button type="submit" class="btn" style="width: 100%; font-size: 18px; padding: 15px;">Simpan Data & Wajah</button>
+
+            <hr style="margin:30px 0;border:0;
+                       border-top:1px solid #ddd;">
+
+            <button type="submit" class="btn"
+                    style="width:100%;font-size:18px;padding:15px;">
+                Simpan Data & Wajah
+            </button>
+
         </form>
     </div>
+
+
+    <!-- ==================================
+         PERSETUJUAN REGISTRASI RFID
+    =================================== -->
+
+    <div class="card" style="max-width:1100px;margin:30px auto;">
+
+        <div style="display:flex;justify-content:space-between;
+                    align-items:center;flex-wrap:wrap;gap:10px;">
+
+            <div>
+                <h2 style="margin-bottom:5px;">
+                    Persetujuan Registrasi RFID
+                </h2>
+
+                <p style="color:#777;margin-top:0;">
+                    Periksa identitas sebelum memberikan persetujuan akses.
+                </p>
+            </div>
+
+            <div style="background:#fff3cd;padding:10px 15px;
+                        border-radius:8px;color:#856404;">
+                <b>{jumlah_pending}</b> Pendaftaran Menunggu
+            </div>
+
+        </div>
+
+        <div style="overflow-x:auto;">
+
+            <table style="min-width:850px;">
+
+                <thead>
+                    <tr>
+                        <th style="width:50px;">
+                            Pilih
+                        </th>
+                        <th>NIM</th>
+                        <th>Nama</th>
+                        <th>Program Studi</th>
+                        <th>Fakultas</th>
+                        <th>UID RFID</th>
+                        <th>Waktu Daftar</th>
+                    </tr>
+                </thead>
+
+                <tbody>
+                    {baris_pending}
+                </tbody>
+
+            </table>
+
+        </div>
+
+        <div style="margin-top:20px;display:flex;
+                    gap:10px;flex-wrap:wrap;">
+
+            <button type="button" class="btn"
+                    onclick="prosesPersetujuan('disetujui')">
+                ✓ Setujui yang Dipilih
+            </button>
+
+            <button type="button" class="btn btn-danger"
+                    onclick="prosesPersetujuan('ditolak')">
+                ✕ Tolak yang Dipilih
+            </button>
+
+        </div>
+
+        <p id="statusPersetujuan"
+           style="margin-top:15px;font-weight:bold;"></p>
+
+    </div>
+
+
     <script>
+
+        // ==================================
+        // PENGATURAN PROGRAM STUDI
+        // ==================================
+
         const dataProdi = {str({k: v for k, v in DATA_PRODI.items()}).replace("'", '"')};
+
         const prodiPerFakultas = {{}};
+
         for (const [prodi, fakultas] of Object.entries(dataProdi)) {{
-            if (!prodiPerFakultas[fakultas]) prodiPerFakultas[fakultas] = [];
+            if (!prodiPerFakultas[fakultas]) {{
+                prodiPerFakultas[fakultas] = [];
+            }}
+
             prodiPerFakultas[fakultas].push(prodi);
         }}
+
         function updateProdi() {{
             const fakultas = document.getElementById('fakultas').value;
             const prodiSelect = document.getElementById('prodi');
-            prodiSelect.innerHTML = '<option value="">-- Pilih Prodi --</option>';
+
+            prodiSelect.innerHTML =
+                '<option value="">-- Pilih Prodi --</option>';
+
             if (fakultas && prodiPerFakultas[fakultas]) {{
                 prodiPerFakultas[fakultas].forEach(prodi => {{
-                    const opt = document.createElement('option'); opt.value = prodi; opt.innerHTML = prodi; prodiSelect.appendChild(opt);
+                    const opt = document.createElement('option');
+                    opt.value = prodi;
+                    opt.textContent = prodi;
+                    prodiSelect.appendChild(opt);
                 }});
             }}
         }}
-        const video = document.getElementById('video'); const canvas = document.getElementById('canvas');
-        const status = document.getElementById('statusKamera'); const inputGambar = document.getElementById('image_data');
-        
-        navigator.mediaDevices.enumerateDevices().then(devices => {{
-            const videoDevices = devices.filter(d => d.kind === 'videoinput');
-            let targetCam = videoDevices.find(d => d.label.toLowerCase().includes('integrated') || d.label.toLowerCase().includes('laptop'));
-            if (!targetCam) targetCam = videoDevices[1] || videoDevices[0];
-            return navigator.mediaDevices.getUserMedia({{ video: {{ deviceId: targetCam.deviceId, width: 320, height: 240 }} }});
-        }}).then(stream => {{ video.srcObject = stream; }}).catch(err => {{ status.innerText = "Kamera gagal: " + err; }});
+
+
+        // ==================================
+        // KAMERA PENDAFTARAN MANUAL
+        // ==================================
+
+        const video = document.getElementById('video');
+        const canvas = document.getElementById('canvas');
+        const statusKamera = document.getElementById('statusKamera');
+        const inputGambar = document.getElementById('image_data');
+
+        navigator.mediaDevices.enumerateDevices()
+        .then(devices => {{
+
+            const videoDevices = devices.filter(
+                d => d.kind === 'videoinput'
+            );
+
+            let targetCam = videoDevices.find(
+                d => d.label.toLowerCase().includes('integrated') ||
+                     d.label.toLowerCase().includes('laptop')
+            );
+
+            if (!targetCam) {{
+                targetCam = videoDevices[1] || videoDevices[0];
+            }}
+
+            if (!targetCam) {{
+                throw new Error("Kamera tidak ditemukan.");
+            }}
+
+            return navigator.mediaDevices.getUserMedia({{
+                video: {{
+                    deviceId: targetCam.deviceId,
+                    width: 320,
+                    height: 240
+                }}
+            }});
+
+        }})
+
+        .then(stream => {{
+            video.srcObject = stream;
+        }})
+
+        .catch(err => {{
+            statusKamera.innerText = "Kamera gagal: " + err;
+        }});
+
 
         function ambilFoto() {{
-            const context = canvas.getContext('2d'); context.drawImage(video, 0, 0, 320, 240);
+            const context = canvas.getContext('2d');
+
+            context.drawImage(video, 0, 0, 320, 240);
+
             inputGambar.value = canvas.toDataURL('image/jpeg');
-            status.innerText = "✅ Foto berhasil diambil! Siap disimpan."; status.style.color = "#27ae60";
+
+            statusKamera.innerText =
+                "✅ Foto berhasil diambil! Siap disimpan.";
+
+            statusKamera.style.color = "#27ae60";
         }}
+
+
+        // ==================================
+        // PERSETUJUAN REGISTRASI RFID
+        // ==================================
+
+        async function prosesPersetujuan(keputusan) {{
+
+            const terpilih = Array.from(
+                document.querySelectorAll('.pilih-pendaftaran:checked')
+            ).map(el => el.value);
+
+            const status = document.getElementById(
+                'statusPersetujuan'
+            );
+
+            if (terpilih.length === 0) {{
+                status.style.color = "red";
+                status.innerText =
+                    "Pilih minimal satu pendaftaran terlebih dahulu.";
+                return;
+            }}
+
+            let konfirmasi = keputusan === "disetujui"
+                ? "Setujui pendaftaran yang dipilih?"
+                : "Tolak pendaftaran yang dipilih?";
+
+            if (!confirm(konfirmasi)) {{
+                return;
+            }}
+
+            status.style.color = "#3498db";
+            status.innerText = "Sedang memproses...";
+
+            let berhasil = 0;
+            let gagal = 0;
+
+            for (const id of terpilih) {{
+
+                try {{
+
+                    const response = await fetch(
+                        `/api/pendaftaran-rfid/${{id}}/keputusan`,
+                        {{
+                            method: "POST",
+                            headers: {{
+                                "Content-Type": "application/json"
+                            }},
+                            body: JSON.stringify({{
+                                keputusan: keputusan
+                            }})
+                        }}
+                    );
+
+                    const hasil = await response.json();
+
+                    if (response.ok && hasil.sukses) {{
+                        berhasil++;
+                    }} else {{
+                        gagal++;
+                    }}
+
+                }} catch (error) {{
+                    gagal++;
+                }}
+
+            }}
+
+            status.style.color = gagal === 0 ? "#27ae60" : "#e67e22";
+
+            status.innerText =
+                `Selesai. Berhasil: ${{berhasil}}, gagal: ${{gagal}}.`;
+
+            setTimeout(() => {{
+                window.location.reload();
+            }}, 1500);
+
+        }}
+
     </script>
     """
+
     return buat_halaman(konten)
+
 
 @app.route("/absensi")
 @login_required
